@@ -497,6 +497,19 @@ const [profitEditValue, setProfitEditValue] = useState("");
   const [inventoryRenewalDrafts, setInventoryRenewalDrafts] = useState({});
   const [inventoryRenewMenuId, setInventoryRenewMenuId] = useState("");
   const [lastSlotDecision, setLastSlotDecision] = useState(null);
+  const [passwordNotice, setPasswordNotice] = useState(null);
+  useEffect(() => {
+    if (!passwordNotice) return;
+    // El aviso se renderiza después de guardar. Llevar la vista hasta él.
+    const frame = window.requestAnimationFrame(() => {
+      document.getElementById("jc-password-notice")?.scrollIntoView({
+        behavior: "smooth", block: "center"
+      });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [passwordNotice]);
+  const [closingThirtyDayId, setClosingThirtyDayId] = useState("");
+  const [selectedThirtyDayAccounts, setSelectedThirtyDayAccounts] = useState([]);
   const [lastSlotDuration, setLastSlotDuration] = useState({ tipo: "dias", cantidad: "30" });
   const [promoForm, setPromoForm] = useState({ titulo: "", descripcion: "", precio: "", fecha_inicio: todayISO(), fecha_fin: todayISO(), activo: true });
   const [editingPromotionId, setEditingPromotionId] = useState("");
@@ -767,13 +780,24 @@ const [profitEditValue, setProfitEditValue] = useState("");
       if (!assignmentsBySub.has(a.suscripcion_id)) assignmentsBySub.set(a.suscripcion_id, []);
       assignmentsBySub.get(a.suscripcion_id).push(a);
     }
-    return expiredSubs.filter(sub => {
+    const accounts = data.inventario_historico || data.inventario || [];
+    const thirtyDayIds = new Set(accounts.filter(a => a.duracion_tipo === "dias" && Number(a.duracion_cantidad) === 30).map(a => a.id));
+    const subById = new Map(enrichedSubs.map(sub => [sub.id, sub]));
+    const generalCount = accounts.filter(account => {
+      if (!thirtyDayIds.has(account.id) || ["retirada", "fallida", "reemplazada"].includes(account.estado)) return false;
+      const assigned = (data.asignaciones || []).filter(a => a.activo === true && a.inventario_id === account.id);
+      const last = assigned.map(a => subById.get(a.suscripcion_id)?.fecha_vencimiento).filter(Boolean).sort().at(-1) || account.fecha_vencimiento;
+      return last && last <= todayISO();
+    }).length;
+    const individualCount = expiredSubs.filter(sub => {
+      const assigned = assignmentsBySub.get(sub.id) || [];
+      if (assigned.some(a => thirtyDayIds.has(a.inventario_id))) return false;
       const needsWhatsapp = sub.reporte_vencimiento !== true;
-      const needsRelease = (assignmentsBySub.get(sub.id) || []).some(a =>
-        !managedInventoryNotices.includes(`${a.id}:${sub.fecha_vencimiento}`));
+      const needsRelease = assigned.some(a => !managedInventoryNotices.includes(`${a.id}:${sub.fecha_vencimiento}`));
       return needsWhatsapp || needsRelease;
     }).length;
-  }, [expiredSubs, data.asignaciones, data.inventario_historico, data.inventario, managedInventoryNotices]);
+    return individualCount + generalCount;
+  }, [expiredSubs, enrichedSubs, data.asignaciones, data.inventario_historico, data.inventario, managedInventoryNotices]);
 
   const stats = useMemo(() => ({
     clientes: data.clientes.length,
@@ -934,9 +958,24 @@ const [profitEditValue, setProfitEditValue] = useState("");
     }
     return [...latest.values()]
       .map(assignment => ({ assignment, sub: subscriptions.get(assignment.suscripcion_id), account: inventory.get(assignment.inventario_id) }))
-      .filter(({ sub, account, assignment }) => sub && account && account.etiqueta !== "externa" && sub.days !== null && sub.days <= 0 && assignment.activo === true && !managedInventoryNotices.includes(`${assignment.id}:${sub.fecha_vencimiento}`))
+      .filter(({ sub, account, assignment }) => sub && account && account.etiqueta !== "externa" && !(account.duracion_tipo === "dias" && Number(account.duracion_cantidad) === 30) && sub.days !== null && sub.days <= 0 && assignment.activo === true && !managedInventoryNotices.includes(`${assignment.id}:${sub.fecha_vencimiento}`))
       .sort((a, b) => (a.sub.days ?? 0) - (b.sub.days ?? 0));
   }, [data.asignaciones, data.inventario, data.inventario_historico, enrichedSubs, managedInventoryNotices]);
+
+  // Una cuenta de 30 días requiere UNA alerta general después de terminar el
+  // vencimiento del último cliente, no una por cada perfil.
+  const thirtyDayAccountNotices = useMemo(() => {
+    const subs = new Map(enrichedSubs.map(x => [x.id, x]));
+    const today = todayISO();
+    return (data.inventario_historico || data.inventario || [])
+      .filter(account => account.etiqueta !== "externa" && account.duracion_tipo === "dias" && Number(account.duracion_cantidad) === 30 && !["retirada", "fallida", "reemplazada"].includes(account.estado))
+      .map(account => {
+        const active = (data.asignaciones || []).filter(a => a.inventario_id === account.id && a.activo === true);
+        const lastDate = active.map(a => subs.get(a.suscripcion_id)?.fecha_vencimiento).filter(Boolean).sort().at(-1) || account.fecha_vencimiento;
+        return { account, active, lastDate };
+      })
+      .filter(row => row.lastDate && row.lastDate <= today);
+  }, [data.inventario_historico, data.inventario, data.asignaciones, enrichedSubs]);
 
   const assignmentCountByInventory = useMemo(() => {
     const counts = {};
@@ -1544,9 +1583,17 @@ const [profitEditValue, setProfitEditValue] = useState("");
     }
     await runAction(async () => {
       const editServiceData = (data.servicios || []).find(s => s.id === inventoryEditForm.servicio_id);
+      const before = (data.inventario_historico || data.inventario || []).find(x => x.id === editingInventoryId);
+      const changedPassword = String(inventoryEditForm.clave || "") !== String(before?.clave || "") && Boolean(String(inventoryEditForm.clave || "").trim());
       await api("/api/admin/inventario", { method: "PATCH", body: JSON.stringify({ id: editingInventoryId, ...inventoryEditForm,
         ...(normalizeText(editServiceData?.nombre).includes("emby") ? { notas: composeEmbyNotes(inventoryEditForm.servidor, inventoryEditForm.notas) } : {})
       }) });
+      if (changedPassword) {
+        const linked = (data.asignaciones || []).filter(a => a.inventario_id === editingInventoryId && a.activo === true);
+        const clientIds = new Set(linked.map(a => (data.suscripciones || []).find(sub => sub.id === a.suscripcion_id)?.cliente_id).filter(Boolean));
+        const clients = (data.clientes || []).filter(c => clientIds.has(c.id));
+        setPasswordNotice({ text: `Nueva contraseña de ${editServiceData?.nombre || "servicio"}\n\n${inventoryEditForm.clave}`, clients });
+      }
       setEditingInventoryId("");
       setInventoryEditForm({});
     }, "Cuenta actualizada.");
@@ -2450,6 +2497,68 @@ duracion_cantidad: selectedDeliveryService.duracion_cantidad
     }
   }
 
+  async function bulkReleaseThirtyDayAccounts() {
+    const chosen = thirtyDayAccountNotices.filter(row => selectedThirtyDayAccounts.includes(row.account.id) && row.active.length);
+    if (!chosen.length || working) return;
+    const total = chosen.reduce((sum, row) => sum + row.active.length, 0);
+    if (!window.confirm(`¿Confirmas que ya retiraste estos ${total} cupos de las plataformas oficiales? Solo se liberarán cupos; NO se renovará ni eliminará ninguna cuenta.`)) return;
+    setWorking(true);
+    setError("");
+    const subscriptions = new Map(enrichedSubs.map(s => [s.id, s]));
+    let completed = 0;
+    const failures = [];
+    try {
+      for (const row of chosen) {
+        for (const a of row.active) {
+          const sub = subscriptions.get(a.suscripcion_id);
+          if (!sub?.fecha_vencimiento) { failures.push(`Perfil ${a.cupo_numero}: falta fecha de pedido`); continue; }
+          try {
+            await api("/api/admin/avisos-inventario", { method: "POST", body: JSON.stringify({ asignacion_id: a.id, suscripcion_id: sub.id, fecha_vencimiento: sub.fecha_vencimiento, tipo_gestion: "retirado" }) });
+            completed++;
+          } catch (e) { failures.push(`Perfil ${a.cupo_numero}: ${e.message}`); }
+        }
+      }
+      await refresh();
+      setSelectedThirtyDayAccounts([]);
+      if (failures.length) setError(`${completed} cupos liberados; ${failures.length} pendientes. ${failures[0]}`);
+      else setMessage(`${completed} cupos liberados. Ninguna cuenta fue renovada ni eliminada.`);
+    } finally { setWorking(false); }
+  }
+
+  async function closeThirtyDayAccount(row, action) {
+    if (working || !row || !["renovar", "eliminar"].includes(action)) return;
+    const verb = action === "renovar" ? "renovar" : "retirar del stock";
+    if (!window.confirm(`¿Liberar todos los cupos restantes y ${verb} la cuenta ${row.account.correo || row.account.grupo || "seleccionada"}? Los pedidos y ganancias históricos se conservan.`)) return;
+    setWorking(true);
+    setClosingThirtyDayId(row.account.id);
+    setError("");
+    try {
+      const subs = new Map(enrichedSubs.map(x => [x.id, x]));
+      for (const assignment of row.active) {
+        const sub = subs.get(assignment.suscripcion_id);
+        if (!sub?.fecha_vencimiento) throw new Error(`La asignación ${assignment.id} no tiene pedido o fecha válida. No se puede cerrar automáticamente.`);
+        await api("/api/admin/avisos-inventario", {
+          method: "POST",
+          body: JSON.stringify({ asignacion_id: assignment.id, suscripcion_id: sub.id, fecha_vencimiento: sub.fecha_vencimiento, tipo_gestion: "retirado" })
+        });
+      }
+      await api("/api/admin/inventario", {
+        method: "PATCH",
+        body: JSON.stringify(action === "renovar"
+          ? { id: row.account.id, action: "renovar_cuenta", tipo: "dias", cantidad: 30 }
+          : { id: row.account.id, action: "retirar_cuenta" })
+      });
+      await refresh();
+      setMessage(action === "renovar" ? "Cuenta renovada por 30 días. Cupos liberados sin alterar ventas ni ganancias." : "Cuenta retirada del stock. Historial de ventas y ganancias conservado.");
+    } catch (e) {
+      await refresh().catch(() => {});
+      setError(`No se pudo completar la gestión de la cuenta: ${e.message}. Comprueba su estado antes de repetirla.`);
+    } finally {
+      setClosingThirtyDayId("");
+      setWorking(false);
+    }
+  }
+
   async function markInventoryNoticeManaged(assignment, sub, tipoGestion = "retirado") {
     const clave = `${assignment.id}:${sub.fecha_vencimiento}`;
     await runAction(async () => {
@@ -2472,16 +2581,8 @@ duracion_cantidad: selectedDeliveryService.duracion_cantidad
       selectedInventoryNotices.includes(`${assignment.id}:${sub.fecha_vencimiento}`)
     );
     if (!selected.length || working) return;
-    const remainingPerAccount = {};
-    for (const a of data.asignaciones || []) {
-      if (a.activo === true) remainingPerAccount[a.inventario_id] = (remainingPerAccount[a.inventario_id] || 0) + 1;
-    }
-    const selectedPerAccount = {};
-    for (const { assignment } of selected) selectedPerAccount[assignment.inventario_id] = (selectedPerAccount[assignment.inventario_id] || 0) + 1;
-    if (Object.entries(selectedPerAccount).some(([id, count]) => count >= (remainingPerAccount[id] || 0))) {
-      setError("La selección incluye el último cupo de una cuenta. Gestiona esos últimos cupos individualmente para elegir Renovar cuenta completa o Eliminar cuenta.");
-      return;
-    }
+    // Liberación masiva exclusiva: permite liberar incluso el último cupo,
+    // pero NO renueva, archiva ni borra ninguna cuenta automáticamente.
     setWorking(true);
     setError("");
     setMessage("");
@@ -6542,7 +6643,7 @@ const filteredStreamingInventory = streamingInventory.filter((item) => {
                   <button type="button" className="miniButton jcNoticeManagedButton"
                     disabled={working || !inventoryExpiryNotices.some(({assignment,sub}) => selectedInventoryNotices.includes(`${assignment.id}:${sub.fecha_vencimiento}`))}
                     onClick={markSelectedInventoryNoticesManaged}>
-                    {working ? "Guardando..." : "Gestionar seleccionados"}
+                    {working ? "Liberando..." : "Liberar cupos seleccionados"}
                   </button>
                 </div>
                 <div className="jcInventoryExpiryList jcInventoryNoticeRows">
@@ -6588,6 +6689,61 @@ const filteredStreamingInventory = streamingInventory.filter((item) => {
                 </div>
               </div>
             </details>
+          )}
+          {["pedido", "activas", "vencidas"].includes(view) && thirtyDayAccountNotices.length > 0 && (
+            <details className="jcInventoryExpiryAlert jcInventoryNoticeCompact" aria-label="Cuentas de 30 días listas para gestionar">
+              <summary>⚠️ Gestión de cuentas de 30 días ({thirtyDayAccountNotices.length})</summary>
+              <div className="jcInventoryNoticeContents">
+              <p>Una alerta por cuenta, al finalizar el último cliente. Renovar o retirar del stock conserva los pedidos y las ganancias históricas.</p>
+              <div className="inlineActions" style={{marginBottom:12}}>
+                <button type="button" className="miniButton jcNoticeManagedButton" disabled={working || !thirtyDayAccountNotices.some(row => selectedThirtyDayAccounts.includes(row.account.id) && row.active.length)} onClick={bulkReleaseThirtyDayAccounts}>Liberar cupos de cuentas seleccionadas (solo liberar)</button>
+              </div>
+              {thirtyDayAccountNotices.map(row => (
+                <div key={row.account.id} className="jcInventoryNoticeRow">
+                  {row.active.length > 0 && <label style={{display:"flex",alignItems:"center",gap:8}}><input type="checkbox" disabled={working} checked={selectedThirtyDayAccounts.includes(row.account.id)} onChange={() => setSelectedThirtyDayAccounts(prev => prev.includes(row.account.id) ? prev.filter(id => id !== row.account.id) : [...prev,row.account.id])}/><strong>{row.account.servicios?.nombre || "Servicio"} · {row.account.correo || row.account.grupo || "Cuenta"}</strong></label>}
+                  {row.active.length === 0 && <strong>{row.account.servicios?.nombre || "Servicio"} · {row.account.correo || row.account.grupo || "Cuenta"}</strong>}
+                  <small>Último vencimiento: {formatDate(row.lastDate)} · {row.active.length} cupo(s) todavía asignado(s)</small>
+                  <div className="inlineActions">
+                    <button type="button" className="miniButton primaryMini" disabled={working} onClick={() => closeThirtyDayAccount(row, "renovar")}>↻ Renovar cuenta 30 días</button>
+                    <button type="button" className="miniButton dangerMini" disabled={working} onClick={() => closeThirtyDayAccount(row, "eliminar")}>Eliminar del stock</button>
+                  </div>
+                </div>
+              ))}
+              </div>
+            </details>
+          )}
+          {passwordNotice && (
+            <section
+              id="jc-password-notice"
+              className="card"
+              aria-label="Aviso de nueva contraseña"
+              style={{background:"#092440",border:"1px solid #2580c1",padding:"12px 14px",maxWidth:760,scrollMarginTop:90}}
+            >
+              <div className="sectionTitleRow" style={{marginBottom:7,gap:8}}>
+                <strong style={{fontSize:14}}>🔐 Nueva contraseña · Avisar clientes</strong>
+                <button type="button" className="miniButton" onClick={() => setPasswordNotice(null)}>Cerrar</button>
+              </div>
+              <div style={{display:"flex",alignItems:"flex-start",gap:8,flexWrap:"wrap"}}>
+                <textarea
+                  readOnly
+                  aria-label="Mensaje de nueva contraseña"
+                  rows={3}
+                  value={passwordNotice.text}
+                  style={{flex:"1 1 260px",width:"auto",minWidth:220,maxWidth:"100%",minHeight:65,height:70,resize:"vertical",background:"#071d35",color:"#e8f5ff",padding:"8px 10px",fontSize:13,lineHeight:1.35,margin:0}}
+                />
+                <button type="button" className="miniButton primaryMini" onClick={event => copyText(passwordNotice.text,event)}>Copiar mensaje</button>
+              </div>
+              <div className="inlineActions" style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:9}}>
+                {passwordNotice.clients.length ? passwordNotice.clients.map(client => (
+                  <button type="button" key={client.id} className="miniButton" style={{fontSize:12,padding:"5px 9px"}} onClick={async () => {
+                    await copyText(passwordNotice.text);
+                    const url = whatsappUrl(client.telefono, passwordNotice.text);
+                    if (url) window.open(url,"_blank","noopener,noreferrer");
+                    else setError(`${client.nombre || "Cliente"} no tiene WhatsApp configurado.`);
+                  }}>💬 {client.nombre || "Cliente"}</button>
+                )) : <small>No hay clientes con cupos activos para avisar.</small>}
+              </div>
+            </section>
           )}
           {lastSlotDecision && (
             <div className="jcFinalSlotOverlay" role="presentation">
